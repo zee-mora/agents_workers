@@ -123,6 +123,8 @@ function buildPrompt(wo, imgPaths = [], roles = null) {
   const hint = (wo.files_hint || []).length ? `\n\nFile untuk dimulai:\n${wo.files_hint.join('\n')}` : '';
   const imgs = imgPaths.length ? `\n\nAttached images (read them with the Read tool):\n${imgPaths.join('\n')}` : '';
   const page = '\n\nJika perubahan terlihat di halaman web, akhiri jawaban dengan satu baris `PAGE: /path/halaman` (path saja, untuk screenshot).'
+    + ' Pilih halaman tempat perubahan benar-benar tampil, bukan sekadar homepage.'
+    + ' Screenshot hanya memotret satu layar dari atas: jika bagian yang diubah tidak di paling atas, tambahkan satu baris `FOCUS: <css selector>` (mis. `FOCUS: .location-card`) supaya layar digulir ke elemen itu.'
     + ' Screenshot memakai akun developer. Jika halaman itu harus dilihat sebagai role atau user lain, tambahkan satu baris `AS: role <nama-role>` atau `AS: user <id-user>`.'
     + (roles && Object.keys(roles).length ? `\nRole di DB lokal (role: contoh id user): ${Object.entries(roles).map(([r, id]) => `${r}: ${id ?? '-'}`).join(', ')}.` : ' (nama role Spatie, cek seeder/DB lokal)');
   const revs = wo.revision && Array.isArray(wo.revisions) ? wo.revisions : [];
@@ -141,6 +143,12 @@ function pageUrl(base, text) {
   const m = /^PAGE:\s*(\/[^\s`]*)/m.exec(text || '');
   if (!m || m[1].startsWith('//')) return base;
   try { return new URL(m[1], base).href; } catch { return base; }
+}
+
+// Baris `FOCUS: <css selector>` dari agent -> elemen yang digulir ke layar sebelum foto (bagian yang diubah sering di bawah lipatan).
+function focusTarget(text) {
+  const m = /^FOCUS:\s*`?([^`\n]{1,200}?)`?\s*$/m.exec(text || '');
+  return m ? m[1].trim() : null;
 }
 
 // Baris `AS: role <nama>` / `AS: user <id>` dari agent -> akun yang dipakai untuk foto (lewat fitur change-role / impersonate developer).
@@ -315,7 +323,7 @@ function runSetup(proj) {
 
 const DEVICES = [{ name: 'Desktop', width: 1280, height: 800 }, { name: 'Tablet', width: 768, height: 1024 }, { name: 'HP', width: 390, height: 844 }];
 
-async function screenshot(url, viewport, out, storageState, login, proj, as) {
+async function screenshot(url, viewport, out, storageState, login, proj, as, focus) {
   if (!localUrlOk(url)) return 'URL ditolak (hanya localhost/127.0.0.1)';
   let browser;
   try {
@@ -337,13 +345,24 @@ async function screenshot(url, viewport, out, storageState, login, proj, as) {
     // viewport dari WO = satu foto; tanpa itu: desktop + tablet + HP digabung jadi satu PNG (server hanya menerima satu gambar)
     const devs = viewport?.width ? [{ name: `${viewport.width}px`, ...viewport }] : DEVICES;
     const shots = [];
+    let warn = null;
     for (const d of devs) {
       await page.setViewportSize({ width: d.width, height: d.height || 800 });
       await page.goto(url, { waitUntil: 'networkidle', timeout: 15000 });
       await page.waitForTimeout(3000); // animasi masuk halaman (konten baru muncul ±3 dtk)
+      if (focus) {
+        try {
+          const el = page.locator(focus).first();
+          if (await el.count()) {
+            // evaluate, bukan scrollIntoViewIfNeeded: elemen yang tersembunyi di satu ukuran layar tidak boleh bikin timeout
+            await el.evaluate((e) => { e.scrollIntoView({ block: 'start' }); window.scrollBy(0, -80); }); // -80: ruang untuk header sticky
+            await page.waitForTimeout(1500); // animasi muncul-saat-scroll
+          } else warn = `FOCUS ${focus} tidak ditemukan, foto dari atas halaman`;
+        } catch (e) { warn = `FOCUS ${focus} gagal: ${e.message.split('\n')[0]}`; }
+      }
       shots.push({ name: d.name, w: d.width, h: d.height || 800, b64: (await page.screenshot()).toString('base64') }); // bukan fullPage: fullPage memicu ulang animasi masuk (konten kosong)
     }
-    if (shots.length === 1) { fs.writeFileSync(out, Buffer.from(shots[0].b64, 'base64')); return null; }
+    if (shots.length === 1) { fs.writeFileSync(out, Buffer.from(shots[0].b64, 'base64')); return warn; }
     const H = 700; // semua foto diskalakan ke tinggi sama
     const html = `<body style="margin:0;padding:16px;background:#e5e7eb;font:600 13px sans-serif;display:flex;gap:16px;align-items:flex-start;width:max-content">${shots.map((x) =>
       `<div><div style="margin-bottom:6px;color:#374151">${x.name} (${x.w}×${x.h})</div><img style="display:block;height:${H}px;width:${Math.round(x.w * H / x.h)}px;border:1px solid #9ca3af;background:#fff" src="data:image/png;base64,${x.b64}"></div>`).join('')}</body>`;
@@ -351,7 +370,7 @@ async function screenshot(url, viewport, out, storageState, login, proj, as) {
     await cp.setContent(html);
     await cp.setViewportSize({ width: 100, height: 100 });
     await cp.screenshot({ path: out, fullPage: true });
-    return null;
+    return warn;
   } catch (e) {
     return `screenshot gagal: ${e.message}`;
   } finally {
@@ -478,9 +497,10 @@ async function processWO(wo) {
     const url = wo.verification?.target_url || proj.url;
     if (url) {
       shot = path.join(os.tmpdir(), `${wo.id}.png`);
-      const as = asTarget(pageText);
-      const err = await withServer(proj, url, () => screenshot(pageUrl(url, pageText), wo.verification?.viewport, shot, proj.storage_state, proj.login, proj, as));
+      const as = asTarget(pageText), focus = focusTarget(pageText);
+      const err = await withServer(proj, url, () => screenshot(pageUrl(url, pageText), wo.verification?.viewport, shot, proj.storage_state, proj.login, proj, as, focus));
       if (as) result.logs += `\n[screenshot sebagai ${as.kind} ${as.value}]`;
+      if (focus) result.logs += `\n[screenshot fokus ${focus}]`;
       if (err) result.logs += `\n[${err}]`; // screenshot gagal tidak menggagalkan WO
     }
     result.status = 'COMPLETED';
@@ -709,6 +729,10 @@ function selftest() {
   assert.ok(buildPrompt({ context: 'c' }).includes('cek seeder/DB lokal'));
   assert.ok(!buildPrompt({ context: 'c', mode: 'analyze' }).includes('PAGE:'), 'analisa: tanpa instruksi screenshot');
   assert.strictEqual(asTarget('AS: user abc'), null);
+  assert.strictEqual(focusTarget('PAGE: /\nFOCUS: .location-card'), '.location-card');
+  assert.strictEqual(focusTarget('FOCUS: `#outlets .card:nth-child(2)`'), '#outlets .card:nth-child(2)');
+  assert.strictEqual(focusTarget('tanpa fokus'), null);
+  assert.ok(buildPrompt({ context: 'c' }).includes('FOCUS:'));
   assert.strictEqual(asTarget('AS: role ../../logout'), null);
   assert.strictEqual(asTarget('tanpa AS'), null);
   const ui = require('./ui');
