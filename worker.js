@@ -354,10 +354,29 @@ async function screenshot(url, viewport, out, storageState, login, proj, as, foc
         try {
           const el = page.locator(focus).first();
           if (await el.count()) {
+            // scroll-behavior:smooth (bawaan Bootstrap 5 dll.) bikin scrollBy kedua membatalkan scrollIntoView -> halaman tetap di atas
+            await page.addStyleTag({ content: '*,html,body{scroll-behavior:auto!important}' }).catch(() => {});
             // evaluate, bukan scrollIntoViewIfNeeded: elemen yang tersembunyi di satu ukuran layar tidak boleh bikin timeout
-            // instant: tema dengan `scroll-behavior: smooth` membuat scrollBy membatalkan animasi scrollIntoView (foto tetap di atas)
-            await el.evaluate((e) => { e.scrollIntoView({ block: 'start', behavior: 'instant' }); window.scrollBy({ top: -80, behavior: 'instant' }); }); // -80: ruang untuk header sticky
-            await page.waitForTimeout(1500); // animasi muncul-saat-scroll
+            const top = () => el.evaluate((e) => { const r = e.getBoundingClientRect(); return r.width || r.height ? r.top : null; });
+            if (await top() === null) warn = `FOCUS ${focus} tersembunyi di ${d.name}, foto dari atas halaman`;
+            else {
+              await el.evaluate((e) => {
+                e.scrollIntoView({ block: 'start', behavior: 'instant' }); // ikut menggulir container overflow, bukan cuma window
+                const r = e.getBoundingClientRect();
+                if (r.top < 80) window.scrollBy({ top: r.top - 80, behavior: 'instant' }); // -80: ruang untuk header sticky
+              });
+              await page.waitForTimeout(500);
+              // library smooth-scroll (Lenis, Locomotive, dll.) mengembalikan posisi -> gulir pakai roda mouse yang mereka dengar
+              const t = await top();
+              if (t !== null && (t < 0 || t > (d.height || 800) * 0.6)) {
+                await page.mouse.move(d.width / 2, (d.height || 800) / 2);
+                await page.mouse.wheel(0, t - 80);
+                await page.waitForTimeout(1000);
+              }
+              await page.waitForTimeout(1500); // animasi muncul-saat-scroll
+              const f = await top();
+              if (f === null || f < -50 || f > (d.height || 800) * 0.8) warn = `FOCUS ${focus} tidak berhasil digulir ke layar di ${d.name}`;
+            }
           } else warn = `FOCUS ${focus} tidak ditemukan, foto dari atas halaman`;
         } catch (e) { warn = `FOCUS ${focus} gagal: ${e.message.split('\n')[0]}`; }
       }
