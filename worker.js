@@ -147,7 +147,7 @@ function pageUrl(base, text) {
 
 // Baris `FOCUS: <css selector>` dari agent -> elemen yang digulir ke layar sebelum foto (bagian yang diubah sering di bawah lipatan).
 function focusTarget(text) {
-  const m = /^FOCUS:\s*`?([^`\n]{1,200}?)`?\s*$/m.exec(text || '');
+  const m = /^[`*\s]*FOCUS:[`*\s]*([^`*\n][^`\n]{0,199}?)[`*\s]*$/m.exec(text || ''); // agent sering membungkus dengan ` atau **
   return m ? m[1].trim() : null;
 }
 
@@ -355,7 +355,8 @@ async function screenshot(url, viewport, out, storageState, login, proj, as, foc
           const el = page.locator(focus).first();
           if (await el.count()) {
             // evaluate, bukan scrollIntoViewIfNeeded: elemen yang tersembunyi di satu ukuran layar tidak boleh bikin timeout
-            await el.evaluate((e) => { e.scrollIntoView({ block: 'start' }); window.scrollBy(0, -80); }); // -80: ruang untuk header sticky
+            // instant: tema dengan `scroll-behavior: smooth` membuat scrollBy membatalkan animasi scrollIntoView (foto tetap di atas)
+            await el.evaluate((e) => { e.scrollIntoView({ block: 'start', behavior: 'instant' }); window.scrollBy({ top: -80, behavior: 'instant' }); }); // -80: ruang untuk header sticky
             await page.waitForTimeout(1500); // animasi muncul-saat-scroll
           } else warn = `FOCUS ${focus} tidak ditemukan, foto dari atas halaman`;
         } catch (e) { warn = `FOCUS ${focus} gagal: ${e.message.split('\n')[0]}`; }
@@ -732,6 +733,8 @@ function selftest() {
   assert.strictEqual(focusTarget('PAGE: /\nFOCUS: .location-card'), '.location-card');
   assert.strictEqual(focusTarget('FOCUS: `#outlets .card:nth-child(2)`'), '#outlets .card:nth-child(2)');
   assert.strictEqual(focusTarget('tanpa fokus'), null);
+  assert.strictEqual(focusTarget('`FOCUS: .location-card`'), '.location-card');
+  assert.strictEqual(focusTarget('**FOCUS:** .location-card'), '.location-card');
   assert.ok(buildPrompt({ context: 'c' }).includes('FOCUS:'));
   assert.strictEqual(asTarget('AS: role ../../logout'), null);
   assert.strictEqual(asTarget('tanpa AS'), null);
