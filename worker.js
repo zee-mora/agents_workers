@@ -27,6 +27,16 @@ const RULES = [
   '- Jawaban akhir maksimal 10 baris: file yang diubah + alasan.',
   '- Akhiri jawaban dengan satu baris `COMPLEXITY: simple|complex - alasan singkat`. complex = mengubah struktur database (tabel/kolom/index/migrasi), struktur app (file/modul baru, dihapus, dipindah, routing, dependency, config deploy), logika auth/keamanan/pembayaran, atau perubahan lintas banyak modul, atau kamu ragu. Selain itu simple.',
 ].join('\n');
+// Mode analisa: hanya baca kode + DB lokal (salinan hasil restore, jadi tinker aman), tanpa Edit/Write. Hasil = teks analisa.
+const ANALYZE_TOOLS = 'Read,Glob,Grep,Bash(git log:*),Bash(git show:*),Bash(git diff:*),Bash(git blame:*),Bash(php -l:*),Bash(php artisan route:list:*),Bash(php artisan tinker:*)';
+const ANALYZE_DENIED = DENIED_TOOLS + ',Edit,Write,NotebookEdit';
+const ANALYZE_RULES = [
+  '- MODE ANALISA: jangan mengubah file apa pun. Tugasmu hanya mencari penyebab masalah.',
+  '- Baca kode (dan data di DB lokal lewat php artisan tinker, read-only) sebelum menyimpulkan; jangan menebak.',
+  '- Jawaban akhir: 1) penyebab (file:baris), 2) kenapa terjadi, 3) saran perbaikan singkat, 4) seberapa yakin.',
+  '- Tidak bisa menemukan penyebab: tulis apa yang sudah dicek dan apa yang kurang.',
+  '- Akhiri jawaban dengan satu baris `COMPLEXITY: simple|complex - alasan singkat` untuk perkiraan perbaikannya.',
+].join('\n');
 
 // Penilaian kompleksitas WO (dipakai VPS untuk prioritas audit). Deterministik dari diff, ditambah
 // penilaian agent (baris `COMPLEXITY:`); hasil akhir = yang terberat. Daftar sinyal sengaja konservatif:
@@ -122,6 +132,7 @@ function buildPrompt(wo, imgPaths = [], roles = null) {
     const ri = imgPaths.filter((f) => (r.images || []).includes(path.basename(f))); // gambar pendukung revisi ini (sudah ada di daftar Attached images)
     return `#${i + 1}: ${r.note}${rg}${rf}${ri.length ? `\n   Gambar: ${ri.join(', ')}` : ''}`;
   }).join('\n')}` : '';
+  if (wo.mode === 'analyze') return `Context: ${wo.context}${goals}${hint}${imgs}`; // tanpa PAGE/AS: tidak ada screenshot
   return `Context: ${wo.context}${goals}${hint}${imgs}${rev}${page}`;
 }
 
@@ -242,15 +253,17 @@ async function downloadImages(wo) {
 // ---------- eksekusi ----------
 
 function runClaude(cwd, prompt, wo, addDir) {
+  const analyze = wo.mode === 'analyze';
   const lim = wo.limits || {};
   const budget = Math.min(Number(lim.max_budget_usd) || 0.5, MAX_BUDGET);
   const timeout = Math.min(Number(lim.timeout_sec) || 600, MAX_TIMEOUT) * 1000;
   const model = MODELS.includes(lim.model) ? lim.model : 'sonnet';
   // prompt harus sebelum --allowedTools (variadic). Tanpa shell: tidak ada injection.
   const args = ['-p', prompt, '--output-format', 'stream-json', '--verbose', '--model', model,
-    '--max-budget-usd', String(budget), '--permission-mode', 'acceptEdits',
+    '--max-budget-usd', String(budget), '--permission-mode', analyze ? 'default' : 'acceptEdits',
     ...(addDir ? ['--add-dir', addDir] : []),
-    '--append-system-prompt', RULES, '--disallowedTools', DENIED_TOOLS, '--allowedTools', ALLOWED_TOOLS];
+    '--append-system-prompt', analyze ? ANALYZE_RULES : RULES,
+    '--disallowedTools', analyze ? ANALYZE_DENIED : DENIED_TOOLS, '--allowedTools', analyze ? ANALYZE_TOOLS : ALLOWED_TOOLS];
   const env = { ...process.env };
   delete env.WORKER_TOKEN; // agent tidak boleh melihat token VPS
   delete env.SYNC_MYSQL_USER; delete env.SYNC_MYSQL_PASSWORD; // dan tidak boleh melihat login MySQL untuk sync
@@ -380,6 +393,28 @@ async function processWO(wo) {
     catch (e) { result.logs = `gagal mengunduh lampiran, WO tidak dijalankan: ${e.message}`; return false; }
 
     const baseBranch = git(dir, 'rev-parse', '--abbrev-ref', 'HEAD');
+    if (wo.mode === 'analyze') { // tanpa branch/commit: agent hanya membaca, hasilnya teks analisa
+      if (proj.target === baseBranch) syncTarget(dir, proj.target); // kode lokal terbaru (hanya fast-forward)
+      const at = `[analisa di ${baseBranch} @ ${git(dir, 'rev-parse', '--short', 'HEAD')}${wo.db_source ? `, DB ${wo.db_source}` : ''}]`;
+      const run = await runClaude(dir, buildPrompt(wo, imgPaths), wo, imgDir);
+      result.exit_code = run.code;
+      if (run.timedOut) { result.logs = 'timeout, proses dihentikan'; return false; }
+      let r;
+      try { r = parseResult(run.stdout); } catch { result.logs = `output bukan JSON: ${tail(run.stdout || run.stderr)}`; return false; }
+      result.turns = r.turns; result.tokens = r.tokens; result.cost_usd = r.cost;
+      result.logs = at + '\n' + tail(r.text || r.errors.join('; '));
+      quota = isQuota(r);
+      const bad = classify(r);
+      if (bad) { result.status = bad; return quota; }
+      result.analysis = r.text;
+      const cx = /^COMPLEXITY:\s*(simple|complex)\b\s*-?\s*(.*)$/m.exec(r.text || '');
+      if (cx) { result.complexity = cx[1]; result.complexity_reason = cx[2].slice(0, 300); }
+      // Edit/Write diblokir, tapi tinker/bash masih bisa menulis file: jangan diam-diam meninggalkan tree kotor
+      const dirty = git(dir, 'status', '--porcelain');
+      if (dirty) { result.status = 'NEEDS_REVIEW'; result.logs = `mode analisa tapi working tree berubah, bersihkan manual di laptop:\n${tail(dirty, 500)}\n` + result.logs; return false; }
+      result.status = 'COMPLETED';
+      return false;
+    }
     if (wo.revision) { // revisi: lanjutkan branch WO yang direview, commit baru di atasnya
       const rv = wo.revision;
       if (!/^wo\/[\w.-]+$/.test(rv.branch || '') || !/^[0-9a-f]{7,40}$/.test(rv.head_sha || '')) { result.logs = 'revisi: branch/head_sha tidak valid'; return false; }
@@ -672,6 +707,7 @@ function selftest() {
   assert.strictEqual(parseRoles('error'), null);
   assert.ok(buildPrompt({ context: 'c' }, [], { admin: 3, finance: null }).includes('admin: 3, finance: -'));
   assert.ok(buildPrompt({ context: 'c' }).includes('cek seeder/DB lokal'));
+  assert.ok(!buildPrompt({ context: 'c', mode: 'analyze' }).includes('PAGE:'), 'analisa: tanpa instruksi screenshot');
   assert.strictEqual(asTarget('AS: user abc'), null);
   assert.strictEqual(asTarget('AS: role ../../logout'), null);
   assert.strictEqual(asTarget('tanpa AS'), null);
